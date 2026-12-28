@@ -1,16 +1,21 @@
 """Place, list, read, cancel and watch orders. (Milestones 5 and 7)
 """
 
+import asyncio
+import time
+from collections.abc import AsyncIterable
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Path, Query
+from fastapi.sse import EventSourceResponse, ServerSentEvent
 from sqlalchemy import update
-from sqlmodel import col, select
+from sqlmodel import Session, col, select
 
-from app.database import SessionDep
+from app.config import get_settings
+from app.database import SessionDep, engine
 from app.errors import BadOrder, CannotCancel, OrderNotFound
 from app.models import Dish, Order, OrderItem
-from app.schemas import OrderCreate, OrderPublic, OrderStatus
+from app.schemas import FINAL_STATUSES, OrderCreate, OrderPublic, OrderStatus, StatusEvent
 from app.security import CurrentUser
 
 router = APIRouter(prefix="/orders", tags=["orders"])
@@ -71,3 +76,24 @@ def cancel_order(order: OwnedOrder, session: SessionDep) -> OrderPublic:
         raise CannotCancel()
     session.refresh(order)
     return order
+
+
+def current_status(order_id: int) -> StatusEvent:
+    with Session(engine) as session:
+        order = session.get(Order, order_id)
+        return StatusEvent(order_id=order.id, status=order.status, delivery_minutes=order.delivery_minutes)
+
+
+@router.get("/{order_id}/events", response_class=EventSourceResponse)
+async def order_events(order: OwnedOrder) -> AsyncIterable[ServerSentEvent]:
+    settings = get_settings()
+    deadline = time.monotonic() + settings.events_max_seconds
+    last: StatusEvent | None = None
+    while time.monotonic() < deadline:
+        event = current_status(order.id)
+        if last != event:
+            yield ServerSentEvent(data=event, event="status")
+            last = event
+        if event.status in FINAL_STATUSES:
+            return
+        await asyncio.sleep(settings.poll_seconds)
